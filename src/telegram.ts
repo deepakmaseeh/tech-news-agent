@@ -7,6 +7,7 @@ import { ollamaHealth } from './ollama.js';
 import { getLatestDeliveredReport } from './report.js';
 import { queueFullCollection } from './scheduler.js';
 import { deliverVisualBriefing } from './telegram-delivery.js';
+import { answerQuestion, resolveResearchLanguage } from './research.js';
 import type { Language } from './types.js';
 
 export const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
@@ -14,6 +15,27 @@ export const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
 async function replyLong(ctx:any,text:string) {
   const chunks=text.match(/[\s\S]{1,3800}/g) ?? [text];
   for(const chunk of chunks) await ctx.reply(chunk,{link_preview_options:{is_disabled:true}});
+}
+
+/** Keep the Telegram "typing…" indicator alive while local inference runs. */
+async function withTyping<T>(ctx: { api: Bot['api']; chat: { id: number } }, work: () => Promise<T>): Promise<T> {
+  let active = true;
+  const pulse = (async () => {
+    while (active) {
+      try {
+        await ctx.api.sendChatAction(ctx.chat.id, 'typing');
+      } catch {
+        /* ignore */
+      }
+      await new Promise((r) => setTimeout(r, 4000));
+    }
+  })();
+  try {
+    return await work();
+  } finally {
+    active = false;
+    await pulse;
+  }
 }
 
 bot.use(async(ctx,next)=>{
@@ -54,7 +76,7 @@ bot.command('help',async ctx=>ctx.reply([
   '/trends — recent topic activity',
   '/discover <homepage> — find advertised RSS/Atom feeds',
   '/jobs — queue status',
-  '/language english|hindi|both',
+  '/language english|hindi|both — research answers default to English; Hindi only if set to hindi or you ask for Hindi',
   '/settings — show key configuration',
   '/help — this message',
   '',
@@ -86,14 +108,9 @@ bot.callbackQuery(/^research:(\d+)$/,async ctx=>{
   const articleId=Number(ctx.match[1]);
   const article=db.prepare('SELECT id,title,canonical_url,summary FROM articles WHERE id=?').get(articleId) as {id:number;title:string;canonical_url:string;summary:string|null}|undefined;
   if(!article) { await ctx.answerCallbackQuery({text:'This article is no longer available.'}); return; }
-  await ctx.answerCallbackQuery({text:'Research queued'});
-  const conversation=getConversation(ctx.from.id,ctx.chat!.id);
+  await ctx.answerCallbackQuery({text:'Researching…'});
   const question=`Research this article using the locally collected evidence. Article: ${article.title}\nURL: ${article.canonical_url}\nSource summary: ${article.summary??'not available'}`;
-  const updateId=ctx.update.update_id;
-  db.prepare('INSERT OR IGNORE INTO research_sessions(conversation_id,telegram_update_id,question,status) VALUES (?,?,?,?)').run(conversation.id,updateId,question,'queued');
-  const session=db.prepare('SELECT id FROM research_sessions WHERE telegram_update_id=?').get(updateId) as {id:number};
-  const jobId=addJob('research',{question,language:conversation.language,chatId:ctx.chat!.id,conversationId:conversation.id,sessionId:session.id},`research-update-${updateId}`,1);
-  await ctx.reply(`Research queued (job #${jobId}).`);
+  await runResearch(ctx, question);
 });
 
 async function queueReport(ctx:any, force=false) {
@@ -131,21 +148,30 @@ bot.command('settings',async ctx=>{
   ].join('\n'));
 });
 
-async function queueResearch(ctx:any,question:string) {
+async function runResearch(ctx:any,question:string) {
   if(!question.trim()) return void await ctx.reply('Please provide a question after the command.');
   const conversation=getConversation(ctx.from.id,ctx.chat!.id);
-  db.prepare('INSERT OR IGNORE INTO research_sessions(conversation_id,telegram_update_id,question,status) VALUES (?,?,?,?)').run(conversation.id,ctx.update.update_id,question,'queued');
+  const language=resolveResearchLanguage((conversation.language as Language) || 'english', question);
+  db.prepare('INSERT OR IGNORE INTO research_sessions(conversation_id,telegram_update_id,question,status) VALUES (?,?,?,?)')
+    .run(conversation.id,ctx.update.update_id,question,'running');
   const session=db.prepare('SELECT id FROM research_sessions WHERE telegram_update_id=?').get(ctx.update.update_id) as {id:number};
-  const id=addJob('research',{question,language:conversation.language,chatId:ctx.chat!.id,conversationId:conversation.id,sessionId:session.id},`research-update-${ctx.update.update_id}`,1);
-  await ctx.reply(`Research queued (job #${id}). I’ll search your local collection and return an evidence-linked answer.`);
+  try {
+    const answer=await withTyping(ctx,()=>answerQuestion(question, language, conversation.id, session.id));
+    await replyLong(ctx, answer);
+  } catch (error) {
+    const message=error instanceof Error?error.message:String(error);
+    db.prepare("UPDATE research_sessions SET status='failed',answer=?,completed_at=datetime('now') WHERE id=?")
+      .run(message.slice(0,1500), session.id);
+    await ctx.reply('I could not finish that research request. The local model may be busy — try again in a moment.');
+  }
 }
-bot.command('ask',async ctx=>queueResearch(ctx,ctx.match));
-bot.command('research',async ctx=>queueResearch(ctx,ctx.match));
-bot.command('compare',async ctx=>queueResearch(ctx,`Compare: ${ctx.match}`));
+bot.command('ask',async ctx=>runResearch(ctx,ctx.match));
+bot.command('research',async ctx=>runResearch(ctx,ctx.match));
+bot.command('compare',async ctx=>runResearch(ctx,`Compare: ${ctx.match}`));
 bot.on('message:text',async ctx=>{
   const text=ctx.message.text.trim();
   if(text.startsWith('/')) return;
-  await queueResearch(ctx,text);
+  await runResearch(ctx,text);
 });
 
 bot.command('language',async ctx=>{
@@ -153,7 +179,13 @@ bot.command('language',async ctx=>{
   if(!['english','hindi','both'].includes(value)) return void await ctx.reply('Usage: /language english|hindi|both');
   const conversation=getConversation(ctx.from!.id,ctx.chat!.id);
   db.prepare("UPDATE conversations SET language=?,updated_at=datetime('now') WHERE id=?").run(value,conversation.id);
-  await ctx.reply(`Language preference set to ${value}.`);
+  await ctx.reply(
+    value==='hindi'
+      ? 'Language set to hindi. Research answers will be in Hindi.'
+      : value==='both'
+        ? 'Language set to both. Research still answers in English by default (faster). Ask “in Hindi” when you want a Hindi answer. Reports can still use both.'
+        : 'Language set to english. Research answers will be English-only.'
+  );
 });
 
 bot.command('sources',async ctx=>{

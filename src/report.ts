@@ -208,7 +208,13 @@ export async function buildReportStories(hours = 24): Promise<{
     });
 
     let technical: string | null = null;
-    if (ranking.tier === 'critical' || ranking.tier === 'high') {
+    // Cap expensive Ollama analysis so interactive /ask research is not blocked for minutes.
+    const analyzedSoFar = stories.filter((s) => s.technicalEn).length;
+    if (
+      config.ENABLE_TECHNICAL_ANALYSIS &&
+      analyzedSoFar < 3 &&
+      (ranking.tier === 'critical' || ranking.tier === 'high')
+    ) {
       const evidence = `${refreshed.summary_en || refreshed.summary || ''}\n${(refreshed.content || '').slice(0, 4000)}`;
       technical = await analyzeEventTechnical(event.title, evidence);
       if (technical) {

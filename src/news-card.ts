@@ -59,9 +59,10 @@ export function buildArticleCardCaption(article: NewsCardArticle, language: Lang
   const title = short(article.title || 'Untitled article', 180);
   const meta = [article.source_name, relativePublishedTime(article.published_at), article.source_count && article.source_count > 1 ? `${article.source_count} sources` : null, article.category].filter(Boolean).join(' · ');
   const en = article.summary_en?.trim() || article.summary?.trim() || 'Summary is not available yet.';
-  const hi = article.summary_hi?.trim() || 'सारांश अभी उपलब्ध नहीं है।';
+  const hi = article.summary_hi?.trim() || '';
+  // Hindi block only when requested and a Hindi summary exists (avoids empty/placeholder translation spam).
   const includeEn = language !== 'hindi';
-  const includeHi = language !== 'english';
+  const includeHi = language === 'hindi' || (language === 'both' && Boolean(hi));
   let enLimit = language === 'both' ? 250 : 620;
   let hiLimit = language === 'both' ? 250 : 620;
   const build = () => [
