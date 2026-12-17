@@ -257,6 +257,7 @@ CREATE TABLE IF NOT EXISTS report_runs (
   event_count INTEGER NOT NULL DEFAULT 0,
   source_count INTEGER NOT NULL DEFAULT 0,
   body_html TEXT,
+  body_json TEXT,
   delivery_parts INTEGER,
   error TEXT,
   started_at TEXT,

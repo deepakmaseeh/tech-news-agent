@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { db, claimJob, completeJob, failJob, addJob, getConversation } from './db.js';
 import { fetchSource } from './fetcher.js';
 import { processUnlinkedArticles, answerQuestion, extractClaims, generateArticleSummaries } from './research.js';
-import { generateAndStoreReport, markReportDelivered, findCriticalSecurityEscalations } from './report.js';
-import { deliverHtmlReport } from './telegram-delivery.js';
+import { generateAndStoreReport, markReportDelivered, findCriticalSecurityEscalations, getReportForDelivery } from './report.js';
+import { deliverVisualBriefing } from './telegram-delivery.js';
 import { sendArticleCard } from './news-card.js';
-import type { JobRecord, SourceRecord } from './types.js';
+import type { JobRecord, Language, SourceRecord } from './types.js';
 import type { Bot } from 'grammy';
 import { config } from './config.js';
 
@@ -96,13 +96,12 @@ async function handleJob(job: JobRecord, bot: Bot) {
 
   if (job.type === 'deliver_report') {
     const reportId = Number(payload.reportId);
-    const row = db.prepare(`SELECT id, body_html, status FROM report_runs WHERE id=?`).get(reportId) as
-      | { id: number; body_html: string; status: string }
-      | undefined;
+    const row = getReportForDelivery(reportId);
     if (!row?.body_html) throw new Error(`Report ${reportId} has no body to deliver`);
     if (row.status === 'delivered' && !payload.force) return { skipped: true, reason: 'already_delivered' };
     const chatId = Number(payload.chatId ?? config.TELEGRAM_ALLOWED_USER_ID);
-    const result = await deliverHtmlReport(bot, chatId, row.body_html);
+    const language = (['english', 'hindi', 'both'].includes(row.language) ? row.language : 'both') as Language;
+    const result = await deliverVisualBriefing(bot, chatId, row.body_html, row.body_json, language);
     markReportDelivered(reportId, result.parts, chatId);
     return result;
   }

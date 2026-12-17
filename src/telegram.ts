@@ -6,7 +6,7 @@ import { discoverFeeds } from './fetcher.js';
 import { ollamaHealth } from './ollama.js';
 import { getLatestDeliveredReport } from './report.js';
 import { queueFullCollection } from './scheduler.js';
-import { deliverHtmlReport } from './telegram-delivery.js';
+import { deliverVisualBriefing } from './telegram-delivery.js';
 import type { Language } from './types.js';
 
 export const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
@@ -77,8 +77,9 @@ bot.command('latest',async ctx=>{
   if(!report) {
     return void await ctx.reply('No consolidated briefing stored yet. Use /collect then /report, or wait for the scheduled 21:00 IST report.');
   }
-  await ctx.reply(`Showing latest consolidated report #${report.id}${report.finished_at?` (${report.finished_at})`:''}.`);
-  await deliverHtmlReport(bot, ctx.chat!.id, report.body_html);
+  await ctx.reply(`Showing latest consolidated report #${report.id}${report.finished_at?` (${report.finished_at})`:''} with visual story cards when images are available.`);
+  const language=(['english','hindi','both'].includes(report.language)?report.language:'both') as Language;
+  await deliverVisualBriefing(bot, ctx.chat!.id, report.body_html, report.body_json, language);
 });
 
 bot.callbackQuery(/^research:(\d+)$/,async ctx=>{

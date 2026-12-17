@@ -43,6 +43,7 @@ ensureColumn('events', 'analysis_status', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('events', 'rank_score', 'REAL');
 ensureColumn('events', 'importance_tier', 'TEXT');
 ensureColumn('events', 'updated_meta_at', 'TEXT');
+ensureColumn('report_runs', 'body_json', 'TEXT');
 db.exec(`
 CREATE TABLE IF NOT EXISTS collection_runs (
   id INTEGER PRIMARY KEY,

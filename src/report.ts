@@ -9,6 +9,7 @@ import type { Language } from './types.js';
 
 export interface ReportStory {
   eventId: number;
+  articleId?: number;
   title: string;
   section: string;
   tier: ImportanceTier;
@@ -19,6 +20,11 @@ export interface ReportStory {
   verification: string;
   sources: { name: string; url: string; class: string }[];
   sourceCount: number;
+  imageUrl?: string | null;
+  category?: string;
+  publishedAt?: string | null;
+  sourceName?: string;
+  canonicalUrl?: string;
 }
 
 const SECTION_ORDER = [
@@ -228,6 +234,7 @@ export async function buildReportStories(hours = 24): Promise<{
 
     stories.push({
       eventId: event.id,
+      articleId: refreshed.id,
       title: event.title,
       section,
       tier: ranking.tier,
@@ -242,6 +249,11 @@ export async function buildReportStories(hours = 24): Promise<{
         class: s.credibility_class || sourceClass(s.reliability_notes || '', s.category || ''),
       })),
       sourceCount: event.source_count || sources.length,
+      imageUrl: refreshed.image_url ?? null,
+      category: event.category || refreshed.category || undefined,
+      publishedAt: refreshed.published_at ?? null,
+      sourceName: sources[0]?.name,
+      canonicalUrl: refreshed.canonical_url,
     });
   }
 
@@ -373,7 +385,7 @@ export async function generateAndStoreReport(options?: {
   language?: Language;
   trigger?: string;
   force?: boolean;
-}): Promise<{ reportId: number; html: string; deduped: boolean }> {
+}): Promise<{ reportId: number; html: string; deduped: boolean; bodyJson?: string | null }> {
   const hours = options?.hours ?? config.REPORT_COVERAGE_HOURS;
   const language = options?.language ?? (config.APP_LANGUAGE as Language);
   const windowKey = new Intl.DateTimeFormat('en-CA', {
@@ -386,9 +398,9 @@ export async function generateAndStoreReport(options?: {
 
   if (!options?.force) {
     const existing = db
-      .prepare(`SELECT id, body_html FROM report_runs WHERE dedupe_key=? AND status IN ('generated','delivered')`)
-      .get(dedupeKey) as { id: number; body_html: string } | undefined;
-    if (existing) return { reportId: existing.id, html: existing.body_html, deduped: true };
+      .prepare(`SELECT id, body_html, body_json FROM report_runs WHERE dedupe_key=? AND status IN ('generated','delivered')`)
+      .get(dedupeKey) as { id: number; body_html: string; body_json: string | null } | undefined;
+    if (existing) return { reportId: existing.id, html: existing.body_html, deduped: true, bodyJson: existing.body_json };
   }
 
   const run = db
@@ -402,16 +414,17 @@ export async function generateAndStoreReport(options?: {
   try {
     const { stories, stats } = await buildReportStories(hours);
     const html = renderConsolidatedReport(stories, stats, language);
+    const bodyJson = JSON.stringify({ language, stats, stories: stories.slice(0, 40) });
     db.prepare(
-      `UPDATE report_runs SET status='generated', body_html=?, article_count=?, event_count=?, source_count=?, finished_at=datetime('now') WHERE id=?`
-    ).run(html, stats.articles, stats.events, stats.sources, reportId);
+      `UPDATE report_runs SET status='generated', body_html=?, body_json=?, article_count=?, event_count=?, source_count=?, finished_at=datetime('now') WHERE id=?`
+    ).run(html, bodyJson, stats.articles, stats.events, stats.sources, reportId);
     for (const story of stories.slice(0, 40)) {
       db.prepare(
         `INSERT INTO report_items(report_id,event_id,section,tier,score,title) VALUES (?,?,?,?,?,?)`
       ).run(reportId, story.eventId, story.section, story.tier, story.score, story.title);
     }
     addAudit('report_generated', { reportId, events: stats.events, articles: stats.articles });
-    return { reportId, html, deduped: false };
+    return { reportId, html, deduped: false, bodyJson };
   } catch (error) {
     db.prepare(`UPDATE report_runs SET status='failed', error=?, finished_at=datetime('now') WHERE id=?`).run(
       String(error).slice(0, 1000),
@@ -421,14 +434,30 @@ export async function generateAndStoreReport(options?: {
   }
 }
 
-export function getLatestDeliveredReport(): { id: number; body_html: string; finished_at: string | null } | undefined {
+export function getLatestDeliveredReport(): {
+  id: number;
+  body_html: string;
+  body_json: string | null;
+  finished_at: string | null;
+  language: string;
+} | undefined {
   return db
     .prepare(
-      `SELECT id, body_html, finished_at FROM report_runs
+      `SELECT id, body_html, body_json, finished_at, language FROM report_runs
        WHERE status IN ('generated','delivered') AND body_html IS NOT NULL
        ORDER BY id DESC LIMIT 1`
     )
-    .get() as { id: number; body_html: string; finished_at: string | null } | undefined;
+    .get() as
+    | { id: number; body_html: string; body_json: string | null; finished_at: string | null; language: string }
+    | undefined;
+}
+
+export function getReportForDelivery(reportId: number) {
+  return db
+    .prepare(`SELECT id, body_html, body_json, status, language FROM report_runs WHERE id=?`)
+    .get(reportId) as
+    | { id: number; body_html: string; body_json: string | null; status: string; language: string }
+    | undefined;
 }
 
 export function markReportDelivered(reportId: number, parts: number, chatId: number) {
