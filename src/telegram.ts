@@ -1,4 +1,5 @@
 import { Bot } from 'grammy';
+import { sendArticleCard } from './news-card.js';
 import { config } from './config.js';
 import { db, addJob, addAudit, getConversation, listSources, getStats } from './db.js';
 import { searchArticles } from './db.js';
@@ -64,9 +65,28 @@ bot.command('status',async ctx=>{
 });
 
 bot.command('latest',async ctx=>{
-  const rows=db.prepare(`SELECT a.title,a.summary,a.canonical_url,a.published_at,s.name source_name FROM articles a JOIN sources s ON s.id=a.source_id ORDER BY a.first_seen_at DESC LIMIT 10`).all() as any[];
+  const rows=db.prepare(`SELECT a.id,a.title,a.summary,a.summary_en,a.summary_hi,a.image_url,a.canonical_url,a.published_at,a.category,a.importance,s.name source_name,
+    (SELECT count(DISTINCT axs.source_id) FROM article_sources axs JOIN articles ae ON ae.id=axs.article_id WHERE (a.event_id IS NULL AND ae.id=a.id) OR (a.event_id IS NOT NULL AND ae.event_id=a.event_id)) source_count
+    FROM articles a JOIN sources s ON s.id=a.source_id
+    WHERE a.event_id IS NULL OR a.id=(SELECT a2.id FROM articles a2 WHERE a2.event_id=a.event_id ORDER BY a2.importance DESC,a2.first_seen_at DESC LIMIT 1)
+    ORDER BY a.first_seen_at DESC LIMIT 5`).all() as any[];
   if(!rows.length) return void await ctx.reply('No articles collected yet. Check /sources and /status.');
-  await replyLong(ctx,rows.map((a,i)=>`${i+1}. ${a.title}\n${a.source_name} · ${a.published_at??'date unavailable'}\n${a.canonical_url}`).join('\n\n'));
+  const language=await getLanguage(ctx.from!.id,ctx.chat!.id);
+  for(const article of rows) await sendArticleCard({api:ctx.api},ctx.chat!.id,article,language);
+});
+
+bot.callbackQuery(/^research:(\d+)$/,async ctx=>{
+  const articleId=Number(ctx.match[1]);
+  const article=db.prepare('SELECT id,title,canonical_url,summary FROM articles WHERE id=?').get(articleId) as {id:number;title:string;canonical_url:string;summary:string|null}|undefined;
+  if(!article) { await ctx.answerCallbackQuery({text:'This article is no longer available.'}); return; }
+  await ctx.answerCallbackQuery({text:'Research queued'});
+  const conversation=getConversation(ctx.from.id,ctx.chat!.id);
+  const question=`Research this article using the locally collected evidence. Article: ${article.title}\nURL: ${article.canonical_url}\nSource summary: ${article.summary??'not available'}`;
+  const updateId=ctx.update.update_id;
+  db.prepare('INSERT OR IGNORE INTO research_sessions(conversation_id,telegram_update_id,question,status) VALUES (?,?,?,?)').run(conversation.id,updateId,question,'queued');
+  const session=db.prepare('SELECT id FROM research_sessions WHERE telegram_update_id=?').get(updateId) as {id:number};
+  const jobId=addJob('research',{question,language:conversation.language,chatId:ctx.chat!.id,conversationId:conversation.id,sessionId:session.id},`research-update-${updateId}`,1);
+  await ctx.reply(`Research queued (job #${jobId}).`);
 });
 
 bot.command('briefing',async ctx=>{
@@ -231,7 +251,7 @@ export async function startBot(signal:AbortSignal) {
         await replayInbox();
       }
       const offset=getPollingOffset();
-      const updates=await bot.api.getUpdates({offset,timeout:15,allowed_updates:['message']});
+      const updates=await bot.api.getUpdates({offset,timeout:15,allowed_updates:['message','callback_query']});
       db.prepare("INSERT INTO app_settings(key,value,updated_at) VALUES ('telegram_last_poll_at',?,datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=datetime('now')").run(new Date().toISOString());
       db.prepare("DELETE FROM app_settings WHERE key='telegram_last_error'").run();
       for(const update of updates) {

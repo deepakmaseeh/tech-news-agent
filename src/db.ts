@@ -21,6 +21,13 @@ db.pragma('busy_timeout = 5000');
 db.pragma('synchronous = FULL');
 db.exec(fs.readFileSync(path.resolve('src/schema.sql'), 'utf8'));
 
+// Idempotent additive migration for databases created before Telegram news cards.
+const articleColumns = new Set((db.pragma('table_info(articles)') as {name:string}[]).map(column => column.name));
+for (const [name, definition] of [['image_url','TEXT'],['summary_en','TEXT'],['summary_hi','TEXT']] as const) {
+  if (!articleColumns.has(name)) db.exec(`ALTER TABLE articles ADD COLUMN ${name} ${definition}`);
+}
+db.prepare('INSERT OR IGNORE INTO schema_migrations(version) VALUES (2)').run();
+
 export function seedDefaults() {
   const insertSource = db.prepare(`INSERT OR IGNORE INTO sources
     (name,url,source_type,language,category,reliability_notes,poll_interval_minutes,next_run_at)

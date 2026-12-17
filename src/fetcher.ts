@@ -14,7 +14,7 @@ const USER_AGENT='LocalTechnologyIntelligenceAgent';
 const robotsCache=new Map<string,{expiresAt:number;allowed:(url:string)=>boolean}>();
 const parser = new Parser({
   timeout: config.REQUEST_TIMEOUT_MS,
-  customFields: { item: ['content:encoded', 'dc:creator'] }
+  customFields: { item: ['content:encoded', 'dc:creator', 'media:content', 'media:thumbnail', 'itunes:image', 'image'] }
 });
 
 async function validatePublicUrl(raw: string): Promise<URL> {
@@ -89,16 +89,64 @@ async function isAllowedByRobots(rawUrl:string):Promise<boolean> {
   }
 }
 
-async function extractArticle(url: string): Promise<string | null> {
+function imageCandidate(value: unknown, baseUrl: string): string | null {
+  const raw = typeof value === 'string' ? value : value && typeof value === 'object' ? String((value as any).url ?? (value as any).href ?? '') : '';
+  if (!raw || /^data:/i.test(raw)) return null;
   try {
-    if(!(await isAllowedByRobots(url))) return null;
-    const { response, text } = await safeFetch(url);
-    if (!response.ok || !response.headers.get('content-type')?.toLowerCase().includes('text/html')) return null;
-    const dom = new JSDOM(text, { url });
-    const article = new Readability(dom.window.document).parse();
-    const content = article?.textContent?.trim();
-    return content ? content.slice(0,30000) : cleanText(text).slice(0,12000);
+    const url = new URL(raw, baseUrl);
+    if (url.protocol !== 'https:' || url.username || url.password || /favicon|sprite|1x1|pixel|tracking/i.test(url.pathname)) return null;
+    return url.toString();
   } catch { return null; }
+}
+
+async function validatedImageCandidate(value: unknown, baseUrl: string): Promise<string | null> {
+  const candidate = imageCandidate(value, baseUrl);
+  if (!candidate) return null;
+  try { await validatePublicUrl(candidate); return candidate; } catch { return null; }
+}
+
+async function extractArticle(url: string): Promise<{content:string|null;imageUrl:string|null}> {
+  try {
+    if(!(await isAllowedByRobots(url))) return {content:null,imageUrl:null};
+    const { response, text } = await safeFetch(url);
+    if (!response.ok || !response.headers.get('content-type')?.toLowerCase().includes('text/html')) return {content:null,imageUrl:null};
+    const dom = new JSDOM(text, { url });
+    const document = dom.window.document;
+    const metaImage = document.querySelector('meta[property="og:image"]')?.getAttribute('content')
+      ?? document.querySelector('meta[name="twitter:image"]')?.getAttribute('content')
+      ?? document.querySelector('meta[property="og:image:secure_url"]')?.getAttribute('content');
+    let imageUrl = await validatedImageCandidate(metaImage, url);
+    if (!imageUrl) {
+      const firstImage = [...document.querySelectorAll('article img, main img, img')]
+        .map(img => img.getAttribute('src') ?? img.getAttribute('data-src') ?? img.getAttribute('data-lazy-src'))
+        .find(Boolean);
+      imageUrl = await validatedImageCandidate(firstImage, url);
+    }
+    const article = new Readability(document).parse();
+    const content = article?.textContent?.trim();
+    return {content:content ? content.slice(0,30000) : cleanText(text).slice(0,12000),imageUrl};
+  } catch { return {content:null,imageUrl:null}; }
+}
+
+async function rssImage(item: any, baseUrl: string): Promise<string|null> {
+  const candidates: unknown[] = [];
+  if (item.enclosure?.type?.toLowerCase?.().startsWith('image/')) candidates.push(item.enclosure.url);
+  else if (item.enclosure?.url && /\.(png|jpe?g|webp|gif)(?:[?#]|$)/i.test(item.enclosure.url)) candidates.push(item.enclosure.url);
+  candidates.push(item.image?.url ?? item.image, item['itunes:image']?.href ?? item['itunes:image']);
+  const mediaContent = item['media:content'];
+  if (Array.isArray(mediaContent)) candidates.push(...mediaContent.filter((x:any)=>!x.type || String(x.type).startsWith('image/')));
+  else if (mediaContent) candidates.push(mediaContent);
+  const mediaThumbnail = item['media:thumbnail'];
+  if (Array.isArray(mediaThumbnail)) candidates.push(...mediaThumbnail);
+  else if (mediaThumbnail) candidates.push(mediaThumbnail);
+  const html = String(item['content:encoded'] ?? item.content ?? item.summary ?? '');
+  const htmlImage = html.match(/<img\b[^>]*\b(?:src|data-src)=["']([^"']+)["']/i)?.[1];
+  if (htmlImage) candidates.push(htmlImage);
+  for (const candidate of candidates) {
+    const image = await validatedImageCandidate(candidate, baseUrl);
+    if (image) return image;
+  }
+  return null;
 }
 
 function sha(value: string) { return createHash('sha256').update(value.toLowerCase().replace(/\s+/g,' ').trim()).digest('hex'); }
@@ -119,21 +167,23 @@ async function fetchSourceUnlocked(source: SourceRecord) {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const feed = await parser.parseString(text);
     let added = 0;
-    const items = feed.items ?? [];
+    const items = (feed.items ?? []).slice(0,50);
     const prepared: any[] = [];
     let extractionAttempts=0;
     for (const item of items) {
       let rawContent = String((item as any)['content:encoded'] ?? item.content ?? item.contentSnippet ?? item.summary ?? '');
       const itemUrl=item.link ? new URL(item.link,source.url).toString() : null;
-      if (cleanText(rawContent).length < 180 && itemUrl && extractionAttempts < 4) {
+      let imageUrl=await rssImage(item,source.url);
+      if (itemUrl && extractionAttempts < 4 && (cleanText(rawContent).length < 180 || !imageUrl)) {
         extractionAttempts++;
         const extracted = await extractArticle(itemUrl);
-        if (extracted) { rawContent = extracted; (item as any).__extracted = true; }
+        if (extracted.content && cleanText(rawContent).length < 180) { rawContent = extracted.content; (item as any).__extracted = true; }
+        if (!imageUrl) imageUrl=extracted.imageUrl;
       }
-      prepared.push({ item, rawContent, extracted: Boolean((item as any).__extracted) });
+      prepared.push({ item, rawContent, imageUrl, extracted: Boolean((item as any).__extracted) });
     }
-    const insert = db.prepare(`INSERT OR IGNORE INTO articles(source_id,canonical_url,title,summary,content,language,published_at,category,content_hash,importance)
-      VALUES (@sourceId,@url,@title,@summary,@content,@language,@published,@category,@hash,@importance)`);
+    const insert = db.prepare(`INSERT OR IGNORE INTO articles(source_id,canonical_url,title,summary,content,language,published_at,category,content_hash,importance,image_url)
+      VALUES (@sourceId,@url,@title,@summary,@content,@language,@published,@category,@hash,@importance,@imageUrl)`);
     const version = db.prepare('INSERT OR IGNORE INTO article_versions(article_id,content_hash,content) VALUES (?,?,?)');
     const sourceLink=db.prepare('INSERT OR IGNORE INTO article_sources(article_id,source_id,source_url) VALUES (?,?,?)');
     const tx = db.transaction((rows: any[]) => {
@@ -152,7 +202,7 @@ async function fetchSourceUnlocked(source: SourceRecord) {
         const hash = sha(`${title} ${content}`);
         const signal = `${title} ${summary}`.toLowerCase();
         const importance = /critical vulnerability|zero.day|actively exploited|security advisory|security alert|known exploited vulnerabilities|adds.*vulnerabilities|ransomware|cve-\d|major release|new flagship model|model released|launches.*gpu|重大|गंभीर सुरक्षा|नया मॉडल जारी/i.test(signal) ? 4 : /launch|release|announces|introduces|benchmark|research paper|update|अपडेट|लॉन्च|रिलीज/i.test(signal) ? 3 : 1;
-        const result = insert.run({ sourceId:source.id,url,title,summary,content,language,published:item.isoDate ?? item.pubDate ?? null,category:source.category,hash,importance });
+        const result = insert.run({ sourceId:source.id,url,title,summary,content,language,published:item.isoDate ?? item.pubDate ?? null,category:source.category,hash,importance,imageUrl:preparedItem.imageUrl });
         if (result.changes) {
           const id = Number(result.lastInsertRowid);
           version.run(id,hash,content);
@@ -160,10 +210,10 @@ async function fetchSourceUnlocked(source: SourceRecord) {
           added++;
         } else {
           const existing=db.prepare('SELECT id,content_hash FROM articles WHERE canonical_url=?').get(url) as {id:number;content_hash:string}|undefined;
-          if(existing) sourceLink.run(existing.id,source.id,url);
+          if(existing) { sourceLink.run(existing.id,source.id,url); if(preparedItem.imageUrl) db.prepare('UPDATE articles SET image_url=coalesce(image_url,?) WHERE id=?').run(preparedItem.imageUrl,existing.id); }
           if(existing && existing.content_hash!==hash) {
-            db.prepare(`UPDATE articles SET title=?,summary=?,content=?,language=?,published_at=coalesce(?,published_at),content_hash=?,updated_at=datetime('now'),importance=max(importance,?) WHERE id=?`)
-              .run(title,summary,content,language,item.isoDate ?? item.pubDate ?? null,hash,importance,existing.id);
+            db.prepare(`UPDATE articles SET title=?,summary=?,content=?,language=?,published_at=coalesce(?,published_at),content_hash=?,updated_at=datetime('now'),importance=max(importance,?),image_url=coalesce(?,image_url) WHERE id=?`)
+              .run(title,summary,content,language,item.isoDate ?? item.pubDate ?? null,hash,importance,preparedItem.imageUrl,existing.id);
             version.run(existing.id,hash,content);
           }
         }

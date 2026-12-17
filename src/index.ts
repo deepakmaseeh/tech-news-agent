@@ -52,7 +52,7 @@ for(let i=0;i<config.MAX_CONCURRENT_FETCHES;i++) {
   workerTasks.push(task);
   void task.catch(error=>{console.error('[worker] fetch worker stopped unexpectedly',error);void shutdown('fetch-worker-failed');});
 }
-const aiTask=runWorker(bot,controller.signal,['research','daily_digest','weekly_digest','extract_claims','source_discovery','breaking_alert']);
+const aiTask=runWorker(bot,controller.signal,['research','daily_digest','weekly_digest','extract_claims','source_discovery','breaking_alert','summarize_article']);
 workerTasks.push(aiTask);
 void aiTask.catch(error=>{console.error('[worker] AI worker stopped unexpectedly',error);void shutdown('ai-worker-failed');});
 
