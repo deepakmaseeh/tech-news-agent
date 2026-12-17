@@ -1,10 +1,12 @@
 import { Bot } from 'grammy';
-import { sendArticleCard } from './news-card.js';
 import { config } from './config.js';
 import { db, addJob, addAudit, getConversation, listSources, getStats } from './db.js';
 import { searchArticles } from './db.js';
 import { discoverFeeds } from './fetcher.js';
 import { ollamaHealth } from './ollama.js';
+import { getLatestDeliveredReport } from './report.js';
+import { queueFullCollection } from './scheduler.js';
+import { deliverHtmlReport } from './telegram-delivery.js';
 import type { Language } from './types.js';
 
 export const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
@@ -34,10 +36,12 @@ bot.command('start',async ctx=>{
 });
 
 bot.command('help',async ctx=>ctx.reply([
-  'LOCAL TECHNOLOGY INTELLIGENCE AGENT',
+  'TECH NEWS INTELLIGENCE AGENT',
   '/status — application, database and local model health',
-  '/latest — recently collected articles',
-  '/briefing — generate today’s briefing now',
+  '/latest — latest consolidated briefing (not individual articles)',
+  '/report — generate and deliver today’s consolidated report',
+  '/collect — queue a full source collection pass',
+  '/briefing — alias for /report',
   '/research <question> — investigate collected research',
   '/ask <question> — ask about stored evidence',
   '/compare <subject A> vs <subject B> — compare collected coverage',
@@ -51,9 +55,11 @@ bot.command('help',async ctx=>ctx.reply([
   '/discover <homepage> — find advertised RSS/Atom feeds',
   '/jobs — queue status',
   '/language english|hindi|both',
+  '/settings — show key configuration',
   '/help — this message',
   '',
-  'The application collects only while your laptop and internet connection are available.'
+  'News is collected in the background. Telegram receives consolidated reports (default 21:00 IST), not every article.',
+  `Critical security per-item alerts: ${config.CRITICAL_SECURITY_ALERTS_ENABLED?'ENABLED':'disabled (default)'}.`
 ].join('\n')));
 
 bot.command('status',async ctx=>{
@@ -61,18 +67,18 @@ bot.command('status',async ctx=>{
   const failed=(db.prepare("SELECT count(*) n FROM sources WHERE enabled=1 AND failure_count>0").get() as any).n;
   const telegram=db.prepare("SELECT value FROM app_settings WHERE key='telegram_last_poll_at'").get() as any;
   const telegramError=db.prepare("SELECT value FROM app_settings WHERE key='telegram_last_error'").get() as any;
-  await ctx.reply(`LOCAL AGENT STATUS\n\nDatabase: connected\nSources enabled: ${stats.sources}\nArticles stored: ${stats.articles}\nEvents tracked: ${stats.events}\nPending jobs: ${stats.pendingJobs}\nDead-letter jobs: ${stats.failedJobs}\nFailed Telegram updates: ${stats.failedTelegramUpdates}\nTelegram last poll: ${telegram?.value??'not connected'}\nTelegram error: ${telegramError?.value??'none'}\nSources with errors: ${failed}\nDatabase size: ${(stats.dbBytes/1024/1024).toFixed(1)} MB\nOllama: ${model.ok?'available':'unavailable'}\nModel: ${config.OLLAMA_MODEL}\n${model.error??''}`);
+  const lastReport=getLatestDeliveredReport();
+  const reports=(db.prepare('SELECT count(*) n FROM report_runs').get() as {n:number}).n;
+  await ctx.reply(`LOCAL AGENT STATUS\n\nDatabase: connected\nSources enabled: ${stats.sources}\nArticles stored: ${stats.articles}\nEvents tracked: ${stats.events}\nReport runs: ${reports}\nLatest report: ${lastReport?`#${lastReport.id}`:'none'}\nPending jobs: ${stats.pendingJobs}\nDead-letter jobs: ${stats.failedJobs}\nFailed Telegram updates: ${stats.failedTelegramUpdates}\nTelegram last poll: ${telegram?.value??'not connected'}\nTelegram error: ${telegramError?.value??'none'}\nSources with errors: ${failed}\nDatabase size: ${(stats.dbBytes/1024/1024).toFixed(1)} MB\nOllama: ${model.ok?'available':'unavailable'}\nModel: ${config.OLLAMA_MODEL}\nDaily report: ${String(config.DAILY_BRIEFING_HOUR).padStart(2,'0')}:${String(config.DAILY_BRIEFING_MINUTE).padStart(2,'0')} ${config.TIMEZONE}\nPer-article alerts: ${config.CRITICAL_SECURITY_ALERTS_ENABLED?'critical-security only':'disabled'}\n${model.error??''}`);
 });
 
 bot.command('latest',async ctx=>{
-  const rows=db.prepare(`SELECT a.id,a.title,a.summary,a.summary_en,a.summary_hi,a.image_url,a.canonical_url,a.published_at,a.category,a.importance,s.name source_name,
-    (SELECT count(DISTINCT axs.source_id) FROM article_sources axs JOIN articles ae ON ae.id=axs.article_id WHERE (a.event_id IS NULL AND ae.id=a.id) OR (a.event_id IS NOT NULL AND ae.event_id=a.event_id)) source_count
-    FROM articles a JOIN sources s ON s.id=a.source_id
-    WHERE a.event_id IS NULL OR a.id=(SELECT a2.id FROM articles a2 WHERE a2.event_id=a.event_id ORDER BY a2.importance DESC,a2.first_seen_at DESC LIMIT 1)
-    ORDER BY a.first_seen_at DESC LIMIT 5`).all() as any[];
-  if(!rows.length) return void await ctx.reply('No articles collected yet. Check /sources and /status.');
-  const language=await getLanguage(ctx.from!.id,ctx.chat!.id);
-  for(const article of rows) await sendArticleCard({api:ctx.api},ctx.chat!.id,article,language);
+  const report=getLatestDeliveredReport();
+  if(!report) {
+    return void await ctx.reply('No consolidated briefing stored yet. Use /collect then /report, or wait for the scheduled 21:00 IST report.');
+  }
+  await ctx.reply(`Showing latest consolidated report #${report.id}${report.finished_at?` (${report.finished_at})`:''}.`);
+  await deliverHtmlReport(bot, ctx.chat!.id, report.body_html);
 });
 
 bot.callbackQuery(/^research:(\d+)$/,async ctx=>{
@@ -89,10 +95,39 @@ bot.callbackQuery(/^research:(\d+)$/,async ctx=>{
   await ctx.reply(`Research queued (job #${jobId}).`);
 });
 
-bot.command('briefing',async ctx=>{
+async function queueReport(ctx:any, force=false) {
   const lang=await getLanguage(ctx.from!.id,ctx.chat!.id);
-  const id=addJob('daily_digest',{language:lang},`manual-digest-update-${ctx.update.update_id}`,2);
-  await ctx.reply(`Briefing queued (job #${id}). I’ll send it when local inference completes.`);
+  const id=addJob('generate_report',{
+    language:lang,
+    trigger:'manual_command',
+    waitForCollection:true,
+    force,
+    chatId:ctx.chat!.id,
+  }, force ? `manual-report-force-${ctx.update.update_id}` : `manual-report-${ctx.update.update_id}`, 2);
+  await ctx.reply(`Consolidated report queued (job #${id}). Collection will finish first when possible; you will receive one briefing, not per-article messages.`);
+}
+
+bot.command('report',async ctx=>queueReport(ctx, String(ctx.match||'').trim().toLowerCase()==='force'));
+bot.command('briefing',async ctx=>queueReport(ctx,false));
+
+bot.command('collect',async ctx=>{
+  const queued=queueFullCollection('telegram_collect');
+  await ctx.reply(`Queued collection for ${queued} enabled source(s). Use /jobs to monitor. No Telegram news spam during collection — use /report when ready.`);
+});
+
+bot.command('settings',async ctx=>{
+  await ctx.reply([
+    'CONFIGURATION',
+    `Timezone: ${config.TIMEZONE}`,
+    `Daily report: ${String(config.DAILY_BRIEFING_HOUR).padStart(2,'0')}:${String(config.DAILY_BRIEFING_MINUTE).padStart(2,'0')}`,
+    `Coverage window: ${config.REPORT_COVERAGE_HOURS}h`,
+    `Main stories: ${config.REPORT_MAX_MAIN_STORIES} · Secondary: ${config.REPORT_MAX_SECONDARY_STORIES}`,
+    `Language default: ${config.APP_LANGUAGE}`,
+    `Model: ${config.OLLAMA_MODEL}`,
+    `Technical analysis: ${config.ENABLE_TECHNICAL_ANALYSIS?'on':'off'}`,
+    `Critical security alerts: ${config.CRITICAL_SECURITY_ALERTS_ENABLED?'ENABLED':'disabled'}`,
+    `Fetch concurrency: ${config.MAX_CONCURRENT_FETCHES}`,
+  ].join('\n'));
 });
 
 async function queueResearch(ctx:any,question:string) {

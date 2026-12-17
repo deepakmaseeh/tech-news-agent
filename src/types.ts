@@ -1,6 +1,17 @@
 export type Language = 'english' | 'hindi' | 'both';
 export type JobStatus = 'pending' | 'running' | 'completed' | 'failed' | 'dead_letter';
-export type JobType = 'fetch_source' | 'research' | 'daily_digest' | 'weekly_digest' | 'source_discovery' | 'extract_claims' | 'breaking_alert' | 'summarize_article';
+export type JobType =
+  | 'fetch_source'
+  | 'research'
+  | 'daily_digest'
+  | 'weekly_digest'
+  | 'source_discovery'
+  | 'extract_claims'
+  | 'breaking_alert'
+  | 'summarize_article'
+  | 'generate_report'
+  | 'deliver_report'
+  | 'process_pipeline';
 
 export interface SourceRecord {
   id: number;
@@ -17,6 +28,9 @@ export interface SourceRecord {
   last_modified: string | null;
   failure_count: number;
   last_error: string | null;
+  credibility_class?: string;
+  domain?: string | null;
+  independence?: string;
 }
 
 export interface ArticleRecord {

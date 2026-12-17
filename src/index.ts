@@ -52,9 +52,14 @@ for(let i=0;i<config.MAX_CONCURRENT_FETCHES;i++) {
   workerTasks.push(task);
   void task.catch(error=>{console.error('[worker] fetch worker stopped unexpectedly',error);void shutdown('fetch-worker-failed');});
 }
-const aiTask=runWorker(bot,controller.signal,['research','daily_digest','weekly_digest','extract_claims','source_discovery','breaking_alert','summarize_article']);
+const aiTask=runWorker(bot,controller.signal,[
+  'research','daily_digest','weekly_digest','extract_claims','source_discovery',
+  'breaking_alert','summarize_article','generate_report','deliver_report','process_pipeline'
+]);
 workerTasks.push(aiTask);
 void aiTask.catch(error=>{console.error('[worker] AI worker stopped unexpectedly',error);void shutdown('ai-worker-failed');});
+console.log(`[app] Consolidated reporting enabled. Critical security alerts: ${config.CRITICAL_SECURITY_ALERTS_ENABLED?'ON':'OFF (default)'}`);
+console.log(`[app] Daily report schedule: ${String(config.DAILY_BRIEFING_HOUR).padStart(2,'0')}:${String(config.DAILY_BRIEFING_MINUTE).padStart(2,'0')} ${config.TIMEZONE}`);
 
 scheduleDueWork();
 schedulerTimer=setInterval(()=>{try{scheduleDueWork();}catch(error){console.error('[scheduler]',error);}},60_000);

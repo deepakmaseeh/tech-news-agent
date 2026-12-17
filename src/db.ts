@@ -28,6 +28,83 @@ for (const [name, definition] of [['image_url','TEXT'],['summary_en','TEXT'],['s
 }
 db.prepare('INSERT OR IGNORE INTO schema_migrations(version) VALUES (2)').run();
 
+function ensureColumn(table: string, name: string, definition: string) {
+  const cols = new Set((db.pragma(`table_info(${table})`) as { name: string }[]).map((c) => c.name));
+  if (!cols.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+}
+
+// Migration v3: consolidated reporting, source credibility, event analysis metadata.
+ensureColumn('sources', 'credibility_class', "TEXT NOT NULL DEFAULT 'technical_publication'");
+ensureColumn('sources', 'domain', 'TEXT');
+ensureColumn('sources', 'independence', "TEXT NOT NULL DEFAULT 'unknown'");
+ensureColumn('events', 'analysis_en', 'TEXT');
+ensureColumn('events', 'analysis_hi', 'TEXT');
+ensureColumn('events', 'analysis_status', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('events', 'rank_score', 'REAL');
+ensureColumn('events', 'importance_tier', 'TEXT');
+ensureColumn('events', 'updated_meta_at', 'TEXT');
+db.exec(`
+CREATE TABLE IF NOT EXISTS collection_runs (
+  id INTEGER PRIMARY KEY,
+  started_at TEXT NOT NULL DEFAULT (datetime('now')),
+  finished_at TEXT,
+  status TEXT NOT NULL DEFAULT 'running',
+  sources_attempted INTEGER NOT NULL DEFAULT 0,
+  sources_succeeded INTEGER NOT NULL DEFAULT 0,
+  sources_failed INTEGER NOT NULL DEFAULT 0,
+  articles_new INTEGER NOT NULL DEFAULT 0,
+  trigger_source TEXT NOT NULL DEFAULT 'scheduler',
+  notes TEXT
+);
+CREATE TABLE IF NOT EXISTS report_runs (
+  id INTEGER PRIMARY KEY,
+  dedupe_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'pending',
+  trigger_source TEXT NOT NULL DEFAULT 'system',
+  language TEXT NOT NULL DEFAULT 'both',
+  coverage_hours INTEGER NOT NULL DEFAULT 24,
+  article_count INTEGER NOT NULL DEFAULT 0,
+  event_count INTEGER NOT NULL DEFAULT 0,
+  source_count INTEGER NOT NULL DEFAULT 0,
+  body_html TEXT,
+  delivery_parts INTEGER,
+  error TEXT,
+  started_at TEXT,
+  finished_at TEXT,
+  delivered_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS report_items (
+  id INTEGER PRIMARY KEY,
+  report_id INTEGER NOT NULL REFERENCES report_runs(id) ON DELETE CASCADE,
+  event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+  section TEXT NOT NULL,
+  tier TEXT NOT NULL,
+  score REAL NOT NULL DEFAULT 0,
+  title TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_report_items_report ON report_items(report_id);
+CREATE TABLE IF NOT EXISTS telegram_deliveries (
+  id INTEGER PRIMARY KEY,
+  report_id INTEGER REFERENCES report_runs(id) ON DELETE SET NULL,
+  chat_id INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  parts INTEGER NOT NULL DEFAULT 1,
+  error TEXT,
+  delivered_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+`);
+db.prepare('INSERT OR IGNORE INTO schema_migrations(version) VALUES (3)').run();
+
+// Retire ordinary per-article alert jobs when the feature is disabled (default).
+if (!config.CRITICAL_SECURITY_ALERTS_ENABLED) {
+  db.prepare(
+    `UPDATE jobs SET status='dead_letter', last_error='Superseded: ordinary per-article Telegram alerts disabled; use consolidated /report', lease_owner=NULL, lease_until=NULL
+     WHERE type='breaking_alert' AND status IN ('pending','running')`
+  ).run();
+}
+
 export function seedDefaults() {
   const insertSource = db.prepare(`INSERT OR IGNORE INTO sources
     (name,url,source_type,language,category,reliability_notes,poll_interval_minutes,next_run_at)
@@ -57,7 +134,11 @@ export function seedDefaults() {
     ['arXiv cs.AI','https://rss.arxiv.org/rss/cs.AI','rss','en','research','Academic preprints; not peer-reviewed by default',1440],
     ['arXiv cs.CL','https://rss.arxiv.org/rss/cs.CL','rss','en','research','Academic preprints; not peer-reviewed by default',1440],
     ['arXiv cs.LG','https://rss.arxiv.org/rss/cs.LG','rss','en','research','Academic preprints; not peer-reviewed by default',1440],
-    ['arXiv cs.CR','https://rss.arxiv.org/rss/cs.CR','rss','en','security','Academic preprints; not peer-reviewed by default',1440]
+    ['arXiv cs.CR','https://rss.arxiv.org/rss/cs.CR','rss','en','security','Academic preprints; not peer-reviewed by default',1440],
+    // Additional feeds — official Atom/RSS endpoints; validate health via /sources
+    ['MIT Technology Review','https://www.technologyreview.com/feed/','rss','en','technology-press','Independent technology journalism',60],
+    ['The Register','https://www.theregister.com/headlines.atom','rss','en','technology-press','Independent technology journalism',60],
+    ['IEEE Spectrum','https://spectrum.ieee.org/feeds/feed.rss','rss','en','technology-press','Established technical publication',60]
   ];
   const tx = db.transaction(() => {
     for (const [name,url,type,language,category,notes,interval] of sources) {
@@ -72,6 +153,40 @@ export function seedDefaults() {
       ['Research Papers',['arxiv','paper','preprint','benchmark','research'],'Scientific and technical research'],
       ['India Technology',['india','indian','hindi','startup','telecom'],'Technology developments from India']
     ] as const) insertTopic.run(name, JSON.stringify(aliases), description);
+
+    // Backfill credibility classes for known sources (idempotent updates).
+    const setClass = db.prepare('UPDATE sources SET credibility_class=?, independence=?, domain=? WHERE url=?');
+    const classMap: [string, string, string, string][] = [
+      ['official_primary', 'vendor', 'openai.com', 'https://openai.com/news/rss.xml'],
+      ['official_primary', 'vendor', 'deepmind.google', 'https://deepmind.google/blog/rss.xml'],
+      ['official_primary', 'vendor', 'blog.google', 'https://blog.google/innovation-and-ai/technology/ai/rss/'],
+      ['academic', 'research_org', 'research.google', 'https://research.google/blog/rss/'],
+      ['community', 'ecosystem', 'huggingface.co', 'https://huggingface.co/blog/feed.xml'],
+      ['official_primary', 'vendor', 'mistral.ai', 'https://mistral.ai/news/rss'],
+      ['official_primary', 'vendor', 'blogs.nvidia.com', 'https://blogs.nvidia.com/feed/'],
+      ['official_primary', 'vendor', 'aws.amazon.com', 'https://aws.amazon.com/blogs/machine-learning/feed/'],
+      ['official_primary', 'vendor', 'github.blog', 'https://github.blog/feed/'],
+      ['official_primary', 'vendor', 'engineering.fb.com', 'https://engineering.fb.com/feed/'],
+      ['academic', 'research_org', 'microsoft.com', 'https://www.microsoft.com/en-us/research/feed/'],
+      ['official_primary', 'vendor', 'blog.cloudflare.com', 'https://blog.cloudflare.com/rss/'],
+      ['official_primary', 'vendor', 'ollama.com', 'https://ollama.com/blog/rss.xml'],
+      ['academic', 'research_org', 'machinelearning.apple.com', 'https://machinelearning.apple.com/rss.xml'],
+      ['official_primary', 'vendor', 'pytorch.org', 'https://pytorch.org/blog/feed.xml'],
+      ['official_advisory', 'government', 'cisa.gov', 'https://www.cisa.gov/cybersecurity-advisories/all.xml'],
+      ['independent_press', 'independent', 'arstechnica.com', 'https://arstechnica.com/ai/feed/'],
+      ['independent_press', 'independent', 'techcrunch.com', 'https://techcrunch.com/category/artificial-intelligence/feed/'],
+      ['independent_press', 'independent', 'technologyreview.com', 'https://www.technologyreview.com/feed/'],
+      ['independent_press', 'independent', 'theregister.com', 'https://www.theregister.com/headlines.atom'],
+      ['technical_publication', 'independent', 'spectrum.ieee.org', 'https://spectrum.ieee.org/feeds/feed.rss'],
+      ['technical_publication', 'regional_press', 'gadgets360.com', 'https://www.gadgets360.com/rss/feeds'],
+      ['technical_publication', 'regional_press', 'hindi.gadgets360.com', 'https://hindi.gadgets360.com/rssfeed'],
+      ['technical_publication', 'regional_press', '91mobiles.com', 'https://www.91mobiles.com/hindi/feed/'],
+      ['academic', 'preprint', 'arxiv.org', 'https://rss.arxiv.org/rss/cs.AI'],
+      ['academic', 'preprint', 'arxiv.org', 'https://rss.arxiv.org/rss/cs.CL'],
+      ['academic', 'preprint', 'arxiv.org', 'https://rss.arxiv.org/rss/cs.LG'],
+      ['academic', 'preprint', 'arxiv.org', 'https://rss.arxiv.org/rss/cs.CR'],
+    ];
+    for (const [credibility, independence, domain, url] of classMap) setClass.run(credibility, independence, domain, url);
   });
   tx();
 }

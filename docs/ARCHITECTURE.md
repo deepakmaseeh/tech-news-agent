@@ -12,15 +12,17 @@ One local Node.js process owns the Telegram bot, scheduler, job workers and SQLi
 4. When a feed entry contains little text, Readability/jsdom attempts article extraction for at most four entries per feed run.
 5. Article URLs are canonicalized; content fingerprints detect changes; article versions retain changes for the configured period.
 6. Research processing groups similar recent titles into events and tags topics using deterministic aliases.
-7. High-importance keyword matches enqueue bilingual alert jobs. The alert is explicitly labelled source-reported.
-8. The AI worker handles research, digests, alerts and claim extraction using Ollama on loopback.
-9. Answers and reports are stored with source IDs/URLs and session provenance.
+7. Background `summarize_article` jobs cache bilingual summaries. **No ordinary Telegram news messages are sent during collection.**
+8. At the scheduled report time (default 21:00 Asia/Kolkata), `generate_report` ranks clustered events and builds one HTML briefing; `deliver_report` sends it (split safely if needed).
+9. Optional critical-security alerts require `CRITICAL_SECURITY_ALERTS_ENABLED=true` (default false).
+10. Interactive research answers remain on-demand via `/ask` / `/research`.
 
 ## Worker lanes
 
 - Fetch lane: `fetch_source`, configurable concurrency 1–8 (default 3).
-- AI lane: `research`, `daily_digest`, `weekly_digest`, `extract_claims`, `breaking_alert`, `source_discovery`; one worker only.
+- AI / report lane: `research`, `generate_report`, `deliver_report`, `process_pipeline`, `summarize_article`, `extract_claims`, `daily_digest`/`weekly_digest` (routed to consolidated report), optional `breaking_alert`, `source_discovery`.
 - Jobs are idempotency-keyed and have bounded attempts, leases and dead-letter status.
+- **Invariant:** only `deliver_report` (and optional critical-security `breaking_alert`) send news-related Telegram messages.
 
 ## Persistence
 

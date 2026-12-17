@@ -233,3 +233,54 @@ END;
 INSERT OR IGNORE INTO schema_migrations(version) VALUES (1);
 
 CREATE TABLE IF NOT EXISTS alerts_sent (article_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE, sent_at TEXT NOT NULL DEFAULT (datetime('now')));
+
+CREATE TABLE IF NOT EXISTS collection_runs (
+  id INTEGER PRIMARY KEY,
+  started_at TEXT NOT NULL DEFAULT (datetime('now')),
+  finished_at TEXT,
+  status TEXT NOT NULL DEFAULT 'running',
+  sources_attempted INTEGER NOT NULL DEFAULT 0,
+  sources_succeeded INTEGER NOT NULL DEFAULT 0,
+  sources_failed INTEGER NOT NULL DEFAULT 0,
+  articles_new INTEGER NOT NULL DEFAULT 0,
+  trigger_source TEXT NOT NULL DEFAULT 'scheduler',
+  notes TEXT
+);
+CREATE TABLE IF NOT EXISTS report_runs (
+  id INTEGER PRIMARY KEY,
+  dedupe_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'pending',
+  trigger_source TEXT NOT NULL DEFAULT 'system',
+  language TEXT NOT NULL DEFAULT 'both',
+  coverage_hours INTEGER NOT NULL DEFAULT 24,
+  article_count INTEGER NOT NULL DEFAULT 0,
+  event_count INTEGER NOT NULL DEFAULT 0,
+  source_count INTEGER NOT NULL DEFAULT 0,
+  body_html TEXT,
+  delivery_parts INTEGER,
+  error TEXT,
+  started_at TEXT,
+  finished_at TEXT,
+  delivered_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS report_items (
+  id INTEGER PRIMARY KEY,
+  report_id INTEGER NOT NULL REFERENCES report_runs(id) ON DELETE CASCADE,
+  event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+  section TEXT NOT NULL,
+  tier TEXT NOT NULL,
+  score REAL NOT NULL DEFAULT 0,
+  title TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_report_items_report ON report_items(report_id);
+CREATE TABLE IF NOT EXISTS telegram_deliveries (
+  id INTEGER PRIMARY KEY,
+  report_id INTEGER REFERENCES report_runs(id) ON DELETE SET NULL,
+  chat_id INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  parts INTEGER NOT NULL DEFAULT 1,
+  error TEXT,
+  delivered_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);

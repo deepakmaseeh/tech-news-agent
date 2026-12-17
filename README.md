@@ -6,7 +6,7 @@ A local-first, single-user technology news and research assistant. It collects t
 
 - **Coverage:** AI/LLMs, software engineering, hardware/infrastructure, cybersecurity, technical research and India-related technology.
 - **Languages:** English and Hindi. Original article text is retained; summaries and answers can be English, Hindi or both.
-- **Delivery:** important breaking alerts, on-demand research, daily briefing and weekly briefing.
+- **Delivery:** **consolidated Telegram briefings** (default 21:00 IST), on-demand research, and manual `/report`. Ordinary per-article Telegram news spam is disabled. Critical-security alerts are optional and off by default.
 - **Local-first:** SQLite and model inference run on this computer. No cloud LLM, hosted database, webhook, public endpoint or paid API is required.
 - **External services:** Telegram and public news sources still require internet access. Telegram messages pass through Telegram's infrastructure.
 
@@ -49,8 +49,8 @@ notepad .env
 .\get-telegram-id.ps1
 # Put the returned ID in TELEGRAM_ALLOWED_USER_ID in .env
 
-# 5. Pull the initial local model (choose 2B baseline first)
-ollama pull qwen3.5:2b
+# 5. Pull / use a local instruct model (example)
+ollama pull qwen3:4b-instruct-2507-q4_K_M
 
 # 6. Verify database, FTS5 and Ollama
 npm run db:check
